@@ -48,10 +48,11 @@ class Snapshot:
 class RoundRobin:
     """Shared round-robin cursor over a tuple of addresses.
 
-    ``next`` returns the address and its slot in the current rotation.  The
-    cursor wraps with a modulo, so a table shrink is safe, and ``reset`` is
-    called when a new table generation is installed so rotation restarts at the
-    first address in the deterministic order.
+    The service owns the actual selection (it has to skip addresses that are
+    still warming their caches); this class only remembers which slot is next.
+    ``advance_to`` repositions the cursor just after a picked slot, so a table
+    shrink is safe (the cursor is always taken modulo the table size) and
+    cooling addresses scanned past stay next in rotation.
     """
 
     def __init__(self) -> None:
@@ -63,17 +64,13 @@ class RoundRobin:
         with self._lock:
             return self._cursor
 
-    def next(self, addresses: tuple[str, ...]) -> tuple[str, int] | None:
-        if not addresses:
-            return None
-        with self._lock:
-            index = self._cursor % len(addresses)
-            self._cursor = (index + 1) % len(addresses)
-            return addresses[index], index
+    def advance_to(self, index: int, size: int) -> None:
+        """Position the cursor just after ``index`` in a table of ``size``."""
 
-    def reset(self) -> None:
+        if size == 0:
+            return
         with self._lock:
-            self._cursor = 0
+            self._cursor = (index + 1) % size
 
 
 def _append_unique(mapping: dict[str, list[str]], key: str, value: str) -> None:

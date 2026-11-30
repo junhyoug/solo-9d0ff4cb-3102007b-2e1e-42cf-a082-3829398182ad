@@ -288,6 +288,21 @@ class RecentEventView(BaseModel):
     generation: int
 
 
+class WarmupEndpointView(BaseModel):
+    warming: bool
+    warmup_elapsed_seconds: float
+    warmup_remaining_seconds: float
+    last_selected_seconds_ago: float | None
+    selectable_now: bool
+    retry_after_seconds: float
+
+
+class WarmupView(BaseModel):
+    warmup_seconds: float
+    interval_seconds: float
+    addresses: dict[str, WarmupEndpointView]
+
+
 class StatusResponse(BaseModel):
     generation: int
     ready_addresses: list[str]
@@ -298,6 +313,7 @@ class StatusResponse(BaseModel):
     counters: dict[str, int]
     selections: dict[str, int]
     round_robin_cursor: int
+    warmup: WarmupView
     recent_events: list[RecentEventView]
 
 

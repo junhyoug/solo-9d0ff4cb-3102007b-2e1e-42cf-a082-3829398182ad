@@ -6,11 +6,13 @@ import json
 import threading
 import uuid
 from collections import Counter, deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from .registry import Endpoint, RoundRobin, Slice, Snapshot, build_snapshot
 from .schemas import SliceEventIn, SliceIn
+from .warmup import WarmupTracker
 
 
 def utcnow() -> datetime:
@@ -79,7 +81,12 @@ class RoutingService:
     either the whole old table or the whole new one.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        warmup_seconds: float = 6.0,
+        interval_seconds: float = 2.0,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
         self._lock = threading.RLock()
         self._slices: dict[str, Slice] = {}
         self._snapshot: Snapshot = build_snapshot([])
@@ -90,11 +97,13 @@ class RoutingService:
         self._pending: PendingResync | None = None
 
         self._rr = RoundRobin()
+        self._warmup = WarmupTracker(warmup_seconds, interval_seconds, clock)
         self._counters: Counter[str] = Counter(
             {
                 "forward_ok": 0,
                 "forward_upstream_error": 0,
                 "forward_no_ready": 0,
+                "forward_warming": 0,
                 "events_applied": 0,
                 "events_rejected": 0,
                 "resync_committed": 0,
@@ -105,6 +114,21 @@ class RoutingService:
         self._selections: Counter[str] = Counter()
         self._events: deque[dict] = deque(maxlen=100)
         self._event_seq = 0
+
+    # --------------------------------------------------------- table commits
+
+    def _commit_snapshot(self, slices: dict[str, Slice], snapshot: Snapshot) -> None:
+        """Atomically install a new table and reconcile warm-up state.
+
+        Addresses that remain ready keep warming; addresses that lost
+        readiness forget their state; (re-)appearing ready addresses start a
+        fresh warm-up even if no request ever observes the commit.
+        """
+
+        self._slices = slices
+        self._snapshot = snapshot
+        self._generation += 1
+        self._warmup.reconcile(snapshot.ready_addresses)
 
     # ------------------------------------------------------------------ log
 
@@ -126,10 +150,6 @@ class RoutingService:
     def generation(self) -> int:
         with self._lock:
             return self._generation
-
-    def _snapshot(self) -> Snapshot:
-        with self._lock:
-            return self._snapshot
 
     # -------------------------------------------------------- subscription
 
@@ -189,9 +209,7 @@ class RoutingService:
             changed = staged != self._slices
             if changed:
                 snapshot = build_snapshot(staged.values())
-                self._slices = staged
-                self._snapshot = snapshot
-                self._generation += 1
+                self._commit_snapshot(staged, snapshot)
                 # The log entry above used the pre-commit generation; this one
                 # records the commit itself.
                 self._log(
@@ -292,9 +310,7 @@ class RoutingService:
                         merged[slice_doc.name] = slice_doc
                 snapshot = build_snapshot(merged.values())
                 # Single atomic swap: readers see old or new, never a mix.
-                self._slices = merged
-                self._snapshot = snapshot
-                self._generation += 1
+                self._commit_snapshot(merged, snapshot)
                 self._pending = None
                 self._counters["resync_committed"] += 1
                 self._log(
@@ -330,19 +346,53 @@ class RoutingService:
 
     # ------------------------------------------------------------ selection
 
-    def select(self) -> dict | None:
-        """Pick the next ready address, counting each address once per rotation."""
+    def select(self) -> dict:
+        """Pick the next ready address that can take traffic right now.
+
+        Rotation starts at the shared round-robin cursor.  Addresses that are
+        not ready never appear in the snapshot; ready-but-warming addresses
+        whose 2 s spacing has not elapsed are scanned past.  A warming
+        address that has never been picked remains selectable once, even on
+        the very first poll after it became ready.  When every ready address
+        is cooling, the smallest remaining wait is returned so the caller
+        can answer ``503`` with a ``Retry-After`` hint.
+        """
+
         with self._lock:
             snapshot = self._snapshot
-            picked = self._rr.next(snapshot.ready_addresses)
-            if picked is None:
+            addresses = snapshot.ready_addresses
+            if not addresses:
                 self._counters["forward_no_ready"] += 1
-                return None
-            address, index = picked
-            self._selections[address] += 1
+                return {"outcome": "no_ready"}
+
+            size = len(addresses)
+            start = self._rr.cursor % size
+            earliest_retry: float | None = None
+            for offset in range(size):
+                index = (start + offset) % size
+                address = addresses[index]
+                selectable, retry_after = self._warmup.eligibility(address)
+                if selectable:
+                    # Re-anchor the cursor just after the picked slot so any
+                    # cooling addresses scanned past stay next in rotation.
+                    self._rr.advance_to(index, size)
+                    still_warming = self._warmup.mark_selected(address)
+                    self._selections[address] += 1
+                    return {
+                        "outcome": "selected",
+                        "address": address,
+                        "index": index,
+                        "generation": self._generation,
+                        "warming": still_warming,
+                    }
+                if earliest_retry is None or retry_after < earliest_retry:
+                    earliest_retry = retry_after
+
+            # Ready addresses exist, but all are inside their warm-up gap.
+            self._counters["forward_warming"] += 1
             return {
-                "address": address,
-                "index": index,
+                "outcome": "warming",
+                "retry_after_seconds": max(0.0, earliest_retry or 0.0),
                 "generation": self._generation,
             }
 
@@ -361,9 +411,8 @@ class RoutingService:
             if not slices:
                 return
             merged = {doc.name: _to_slice(doc) for doc in slices}
-            self._slices = merged
-            self._snapshot = build_snapshot(merged.values())
-            self._generation += 1
+            snapshot = build_snapshot(merged.values())
+            self._commit_snapshot(merged, snapshot)
             self._log(
                 "table_seeded",
                 f"{source} seeded {len(merged)} slice(s)",
@@ -378,6 +427,7 @@ class RoutingService:
             self._active_session_id = None
             self._pending = None
             self._rr = RoundRobin()
+            self._warmup.reset()
             self._selections.clear()
             self._counters.clear()
             self._counters.update(
@@ -385,6 +435,7 @@ class RoutingService:
                     "forward_ok": 0,
                     "forward_upstream_error": 0,
                     "forward_no_ready": 0,
+                    "forward_warming": 0,
                     "events_applied": 0,
                     "events_rejected": 0,
                     "resync_committed": 0,
@@ -454,6 +505,11 @@ class RoutingService:
                 "counters": dict(self._counters),
                 "selections": dict(self._selections),
                 "round_robin_cursor": self._rr.cursor,
+                "warmup": {
+                    "warmup_seconds": self._warmup.warmup_seconds,
+                    "interval_seconds": self._warmup.interval_seconds,
+                    "addresses": self._warmup.view(snapshot.ready_addresses),
+                },
                 "recent_events": list(self._events),
             }
 

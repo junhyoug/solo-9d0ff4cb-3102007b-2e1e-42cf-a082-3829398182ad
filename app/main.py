@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from contextlib import asynccontextmanager
 
@@ -28,8 +29,10 @@ from .service import DrillError, RoutingService, parse_initial_slices
 
 DEFAULT_TIMEOUT = float(os.environ.get("DRILL_FORWARD_TIMEOUT", "2.0"))
 FORWARD_PATH = os.environ.get("DRILL_FORWARD_PATH", "/")
+WARMUP_SECONDS = float(os.environ.get("DRILL_WARMUP_SECONDS", "6.0"))
+WARMUP_INTERVAL = float(os.environ.get("DRILL_WARMUP_INTERVAL", "2.0"))
 
-service = RoutingService()
+service = RoutingService(warmup_seconds=WARMUP_SECONDS, interval_seconds=WARMUP_INTERVAL)
 
 DESCRIPTION = """
 用一个 FastAPI 服务演练 Kubernetes 重新分片时的本地转发：
@@ -38,11 +41,14 @@ DESCRIPTION = """
 * 同一地址出现在多个分片里时，只要任一就绪分片还把它标为就绪，它就能接新请求，
   且轮询里每个地址只算一次；
 * 没有任何就绪地址时转发返回 503；
+* 刚就绪的后端仍在预热缓存：预热窗口（默认 6 秒）内可立即接一次流，之后两次
+  选中至少间隔 2 秒，并发请求共用这一间隔；全部就绪地址都在等间隔时返回 503
+  并带 Retry-After；
 * 订阅断线后可分批提交全量清单，全部批次到齐前照旧用旧表转发，
   到齐后一次性换表；
 * 断开的订阅如果迟到提交事件，会被拒绝且不影响转发。
 
-`GET /` 是转发入口，`GET /status` 可观察当前表、轮询游标和各计数器。
+`GET /` 是转发入口，`GET /status` 可观察当前表、轮询游标、各地址预热状态和计数器。
 """
 
 
@@ -84,17 +90,24 @@ async def _drill_error_handler(_: Request, exc: DrillError) -> JSONResponse:
 
 @app.get(
     "/",
-    summary="转发 GET 到就绪后端",
+    summary="转发 GET 到就绪且当前可接流的后端",
     tags=["forward"],
     responses={
         200: {"description": "转发成功，返回后端 JSON"},
-        503: {"description": "没有就绪地址（或刚选中的后端不可用）"},
+        503: {
+            "description": (
+                "没有就绪地址（no_ready_endpoint），或就绪地址都在等预热间隔"
+                "（all_warming，附带 retry_after_seconds 与 Retry-After 头）"
+            )
+        },
         502: {"description": "选中的后端返回错误响应"},
     },
 )
 def forward(request: Request):
-    selection = service.select()
-    if selection is None:
+    decision = service.select()
+    outcome = decision["outcome"]
+
+    if outcome == "no_ready":
         return JSONResponse(
             status_code=503,
             content={
@@ -104,6 +117,20 @@ def forward(request: Request):
             },
         )
 
+    if outcome == "warming":
+        retry_after = max(0.0, decision["retry_after_seconds"])
+        return JSONResponse(
+            status_code=503,
+            headers={"Retry-After": str(max(1, math.ceil(retry_after)))},
+            content={
+                "detail": "all ready endpoints are warming their caches; retry later",
+                "code": "all_warming",
+                "retry_after_seconds": round(retry_after, 3),
+                "generation": decision["generation"],
+            },
+        )
+
+    selection = decision
     try:
         result = forward_get(selection["address"], FORWARD_PATH, DEFAULT_TIMEOUT)
     except UpstreamError as exc:
@@ -124,6 +151,7 @@ def forward(request: Request):
         "selected": selection["address"],
         "rotation_index": selection["index"],
         "generation": selection["generation"],
+        "warming": selection["warming"],
         "upstream": result["body"],
     }
 

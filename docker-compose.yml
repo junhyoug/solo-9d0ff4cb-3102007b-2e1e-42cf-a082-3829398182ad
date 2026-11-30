@@ -1,5 +1,16 @@
 name: endpointslice-drill
 
+x-backend-healthcheck: &backend-healthcheck
+  test:
+    - CMD
+    - python
+    - -c
+    - "import httpx,sys; sys.exit(0 if httpx.get('http://127.0.0.1:9000/healthz', timeout=2).status_code == 200 else 1)"
+  interval: 5s
+  timeout: 3s
+  retries: 6
+  start_period: 10s
+
 services:
   backend-a:
     build:
@@ -11,16 +22,7 @@ services:
       BACKEND_COLOR: blue
     expose:
       - "9000"
-    healthcheck:
-      test:
-        - CMD
-        - python
-        - -c
-        - "import httpx,sys; sys.exit(0 if httpx.get('http://127.0.0.1:9000/healthz', timeout=2).status_code == 200 else 1)"
-      interval: 5s
-      timeout: 3s
-      retries: 6
-      start_period: 10s
+    healthcheck: *backend-healthcheck
 
   backend-b:
     build:
@@ -32,16 +34,21 @@ services:
       BACKEND_COLOR: green
     expose:
       - "9000"
-    healthcheck:
-      test:
-        - CMD
-        - python
-        - -c
-        - "import httpx,sys; sys.exit(0 if httpx.get('http://127.0.0.1:9000/healthz', timeout=2).status_code == 200 else 1)"
-      interval: 5s
-      timeout: 3s
-      retries: 6
-      start_period: 10s
+    healthcheck: *backend-healthcheck
+
+  # Third replica used by the rolling-join walkthrough in /docs and demo.sh:
+  # it starts idle and is added to the slice table while traffic is flowing.
+  backend-c:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    environment:
+      BACKEND_NAME: backend-c
+      BACKEND_ID: c
+      BACKEND_COLOR: orange
+    expose:
+      - "9000"
+    healthcheck: *backend-healthcheck
 
   gateway:
     build:
@@ -52,12 +59,19 @@ services:
         condition: service_healthy
       backend-b:
         condition: service_healthy
+      backend-c:
+        condition: service_healthy
     environment:
       DRILL_INITIAL_SLICES: >-
         [{"name":"demo-slice-a","endpoints":[
           {"address":"http://backend-a:9000","ready":true},
           {"address":"http://backend-b:9000","ready":true}]}]
       DRILL_FORWARD_TIMEOUT: "2.0"
+      # Freshly ready backends warm their caches for 6 s; during that window
+      # each address takes one immediate pick and then at most one pick per
+      # 2 s, shared across concurrent requests.
+      DRILL_WARMUP_SECONDS: "6.0"
+      DRILL_WARMUP_INTERVAL: "2.0"
     ports:
       - "8000:8000"
     healthcheck:
